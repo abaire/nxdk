@@ -168,6 +168,14 @@ static  float           pb_Bias;
 
 static  int         pb_debug_screen_active;
 
+//Set when a GPU error has been reported from DISPATCH_LEVEL (the DPC).
+//The halt is then performed by the next thread that calls pb_begin, at
+//PASSIVE_LEVEL, so that DPCs (e.g. network) and other threads (e.g. the
+//debug monitor) keep running.
+static  volatile int    pb_gpu_error_halted;
+
+#define PB_PASSIVE_LEVEL    0
+
 static  DWORD           pb_DmaChID9Inst;
 static  DWORD           pb_DmaChID10Inst;
 static  DWORD           pb_DmaChID11Inst;
@@ -462,9 +470,23 @@ static DWORD pb_gr_handler(void)
 
                             //calling XReboot() from here doesn't work well.
 
-                            while(1) {
-                              Sleep(2000);
-                            };
+                            pb_gpu_error_halted=1;
+
+                            if (KeGetCurrentIrql()==PB_PASSIVE_LEVEL)
+                            {
+                                while(1) {
+                                  Sleep(2000);
+                                };
+                            }
+
+                            //Called from the DPC: waiting here would block every
+                            //other DPC and thread. Leave PGRAPH FIFO access
+                            //disabled so the GPU stays stopped at the faulting
+                            //method, silence PGRAPH interrupts, and let pb_begin
+                            //halt the calling thread at PASSIVE_LEVEL instead.
+                            VIDEOREG(NV_PGRAPH_INTR_EN)=NV_PGRAPH_INTR_EN_ALL_DISABLE;
+                            VIDEOREG(NV_PGRAPH_INTR)=NV_PGRAPH_INTR_ALL_ENABLE;
+                            return 0;
                         }
                     }
                 }
@@ -786,6 +808,9 @@ static void __stdcall DPC(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument
         if (status&NV_PMC_INTR_0_PCRTC_PENDING) pb_vbl_handler();
 
         if (status&NV_PMC_INTR_0_PGRAPH_PENDING) more|=pb_gr_handler();
+
+        //After a fatal GPU error, leave GPU interrupts disabled and return.
+        if (pb_gpu_error_halted) return;
 
         if (    (VIDEOREG8(NV_PFIFO_DEBUG_0)&NV_PFIFO_DEBUG_0_CACHE_ERROR0_PENDING)||
             (status&NV_PMC_INTR_0_PFIFO_PENDING)    ) more|=pb_fifo_handler();
@@ -1790,6 +1815,15 @@ void pb_reset(void)
 
 uint32_t *pb_begin(void)
 {
+    //A GPU error was reported from the DPC: halt this thread here, where
+    //sleeping lets other threads and DPCs keep running.
+    if (pb_gpu_error_halted)
+    {
+        while(1) {
+          Sleep(2000);
+        };
+    }
+
 #ifdef DBG
     if (pb_Put>=pb_Tail) debugPrint("ERROR! Push buffer overflow! Use pb_reset more often or enlarge push buffer!\n");
 
